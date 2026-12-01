@@ -57,6 +57,16 @@ export async function POST() {
     }
 
     const summary = await runSlotMonitorSync("manual", user.id);
+    if (summary.skipped) {
+      return NextResponse.json({
+        ok: true,
+        rateLimited: true,
+        message:
+          summary.skipMessage ??
+          "Slot checking is temporarily in cooldown to protect your connection with LTFRB.",
+      });
+    }
+
     return NextResponse.json({ ok: true, rateLimited: false, summary });
   } catch (err) {
     return NextResponse.json(

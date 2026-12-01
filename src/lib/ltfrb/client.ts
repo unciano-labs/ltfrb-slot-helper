@@ -25,6 +25,49 @@ const POLITE_HEADERS = {
 
 let cachedFranchiseTypes: { data: FranchiseType[]; fetchedAtMs: number } | null = null;
 
+const MAX_RETRY_AFTER_SECONDS = 2 * 60 * 60; // Cap Retry-After honors at 2 hours
+
+/**
+ * Parses an HTTP Retry-After header (seconds or HTTP date) into whole seconds.
+ */
+export function parseRetryAfterSeconds(raw: string | null, nowMs = Date.now()): number | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  if (/^\d+$/.test(trimmed)) {
+    const secs = Number.parseInt(trimmed, 10);
+    if (secs > 0) return Math.min(secs, MAX_RETRY_AFTER_SECONDS);
+    return null;
+  }
+
+  const parsedMs = Date.parse(trimmed);
+  if (!Number.isNaN(parsedMs) && parsedMs > nowMs) {
+    const secs = Math.ceil((parsedMs - nowMs) / 1000);
+    return Math.min(secs, MAX_RETRY_AFTER_SECONDS);
+  }
+
+  return null;
+}
+
+/**
+ * Typed error raised when LTFRB responds with HTTP 403, 429, or 503 so cron sync
+ * can enter exponential backoff immediately instead of retrying on every tick.
+ */
+export class LtfrbRateLimitError extends Error {
+  readonly httpStatus: number;
+  readonly retryAfterSeconds: number | null;
+
+  constructor(httpStatus: number, retryAfterSeconds: number | null = null) {
+    super(
+      `LTFRB asked us to slow down (HTTP ${httpStatus}). Skipping this check safely.`
+    );
+    this.name = "LtfrbRateLimitError";
+    this.httpStatus = httpStatus;
+    this.retryAfterSeconds = retryAfterSeconds;
+  }
+}
+
 function politeDelay(minMs = 350, maxMs = 850): Promise<void> {
   const ms = Math.floor(minMs + Math.random() * (maxMs - minMs));
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -43,9 +86,8 @@ async function fetchLtfrbJson<T>(path: string): Promise<T> {
     });
 
     if (response.status === 429 || response.status === 503 || response.status === 403) {
-      throw new Error(
-        `LTFRB asked us to slow down (HTTP ${response.status}). Skipping this check safely.`
-      );
+      const retryAfterSeconds = parseRetryAfterSeconds(response.headers.get("retry-after"));
+      throw new LtfrbRateLimitError(response.status, retryAfterSeconds);
     }
 
     if (!response.ok) {
@@ -189,16 +231,22 @@ export async function fetchProvinceSlots(): Promise<SlotEntry[]> {
   return normalizeProvinceSlots(payload.data ?? []);
 }
 
-export async function fetchAllSlots(): Promise<{
+export async function fetchAllSlots(options?: {
+  includeFranchiseTypes?: boolean;
+}): Promise<{
   franchiseTypes: FranchiseType[];
   regionSlots: SlotEntry[];
   provinceSlots: SlotEntry[];
 }> {
+  const includeFranchiseTypes = options?.includeFranchiseTypes ?? true;
   // Fetch sequentially with a small polite jitter instead of concurrent bursts
-  const hadCachedTypes = Boolean(getCachedFranchiseTypesFromMemory());
-  const franchiseTypes = await fetchFranchiseTypes();
-  if (!hadCachedTypes) {
-    await politeDelay();
+  let franchiseTypes = getCachedFranchiseTypesFromMemory() ?? [];
+  if (includeFranchiseTypes) {
+    const hadCachedTypes = Boolean(getCachedFranchiseTypesFromMemory());
+    franchiseTypes = await fetchFranchiseTypes();
+    if (!hadCachedTypes) {
+      await politeDelay();
+    }
   }
   const regionSlots = await fetchRegionSlots();
   await politeDelay();

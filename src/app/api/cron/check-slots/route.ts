@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { LtfrbRateLimitError } from "@/lib/ltfrb/client";
 import { runSlotMonitorSync } from "@/lib/monitor/sync-slots";
 import { verifyCronBearerToken } from "@/lib/security/crypto";
 
@@ -15,6 +16,16 @@ async function handleCron(request: NextRequest) {
     const summary = await runSlotMonitorSync("cron");
     return NextResponse.json({ ok: true, summary });
   } catch (err) {
+    // Keep external schedulers from disabling the job when LTFRB triggers a temporary cooldown
+    if (err instanceof LtfrbRateLimitError) {
+      return NextResponse.json({
+        ok: false,
+        rateLimited: true,
+        httpStatus: err.httpStatus,
+        error: err.message,
+      });
+    }
+
     return NextResponse.json(
       {
         ok: false,

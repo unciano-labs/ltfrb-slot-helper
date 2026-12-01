@@ -1,4 +1,4 @@
-import { fetchAllSlots } from "@/lib/ltfrb/client";
+import { fetchAllSlots, LtfrbRateLimitError } from "@/lib/ltfrb/client";
 import { attemptSlotReservation, type ReservationAttemptSummary } from "@/lib/ltfrb/reservation";
 import type {
   AlertSlotMatch,
@@ -12,6 +12,15 @@ import {
 } from "@/lib/monitor/monetization";
 import { isFranchiseAllowedForAccount } from "@/lib/monitor/preferences";
 import {
+  computeRateLimitBackoffUntil,
+  type CronGuardSkipReason,
+  type CronRunGuardRow,
+  evaluateCronGuard,
+  formatRateLimitErrorMessage,
+  shouldPersistSlotSnapshotBatch,
+  waitCronJitter,
+} from "@/lib/monitor/rate-guard";
+import {
   evaluateAlertDecision,
   matchesWatchRule,
   shouldAutoSubmitProfile,
@@ -23,6 +32,10 @@ import { getTenantContext } from "@/lib/supabase/server";
 export interface SyncRunSummary {
   runId: string;
   checkedAt: string;
+  skipped?: boolean;
+  skipReason?: CronGuardSkipReason;
+  skipMessage?: string;
+  cooldownUntil?: string | null;
   recordsChecked: number;
   rulesEvaluated: number;
   rulesMatched: number;
@@ -39,10 +52,53 @@ export interface SyncRunSummary {
 
 export async function runSlotMonitorSync(
   triggerSource: "cron" | "manual",
-  onlyUserId?: string
+  onlyUserId?: string,
+  options?: { jitterFn?: () => Promise<void> }
 ): Promise<SyncRunSummary> {
   const { supabase, websiteId } = getTenantContext();
   const checkedAt = new Date().toISOString();
+
+  // Check rate-limit circuit breaker, active running lock, and cron min spacing
+  const { data: recentRunRows } = await supabase
+    .from("ltfrb_cron_runs")
+    .select("id, status, started_at, finished_at, error_message")
+    .eq("website_id", websiteId)
+    .order("started_at", { ascending: false })
+    .limit(10);
+
+  const guard = evaluateCronGuard({
+    recentRuns: (recentRunRows as CronRunGuardRow[] | null) ?? [],
+    triggerSource,
+  });
+
+  if (guard.staleRunIdsToCleanup.length > 0) {
+    await supabase
+      .from("ltfrb_cron_runs")
+      .update({
+        status: "error",
+        finished_at: checkedAt,
+        error_message: "Run timed out before completion.",
+      })
+      .eq("website_id", websiteId)
+      .in("id", guard.staleRunIdsToCleanup);
+  }
+
+  if (!guard.allowed) {
+    return {
+      runId: "",
+      checkedAt,
+      skipped: true,
+      skipReason: guard.reason,
+      skipMessage: guard.message,
+      cooldownUntil: guard.cooldownUntil,
+      recordsChecked: 0,
+      rulesEvaluated: 0,
+      rulesMatched: 0,
+      alertsSent: 0,
+      reservationsAttempted: [],
+      openMatches: [],
+    };
+  }
 
   const { data: runRow, error: runInsertError } = await supabase
     .from("ltfrb_cron_runs")
@@ -62,7 +118,15 @@ export async function runSlotMonitorSync(
   const runId = runRow.id as string;
 
   try {
-    const { regionSlots, provinceSlots } = await fetchAllSlots();
+    // Spread cron calls slightly off :00 top-of-minute spikes while lock is already held
+    if (triggerSource === "cron") {
+      const jitterFn = options?.jitterFn ?? (() => waitCronJitter());
+      await jitterFn();
+    }
+
+    const { regionSlots, provinceSlots } = await fetchAllSlots({
+      includeFranchiseTypes: false,
+    });
     const allSlots = [...regionSlots, ...provinceSlots];
 
     // Fetch previous latest remaining counts per slot_key
@@ -71,49 +135,62 @@ export async function runSlotMonitorSync(
       .select("slot_key, remaining, checked_at")
       .eq("website_id", websiteId)
       .order("checked_at", { ascending: false })
-      .limit(allSlots.length * 2);
+      .limit(Math.max(allSlots.length * 2, 200));
 
     const prevMap = new Map<string, number>();
+    let lastSnapshotAtIso: string | null = null;
     for (const row of prevRows ?? []) {
+      if (!lastSnapshotAtIso && typeof row.checked_at === "string") {
+        lastSnapshotAtIso = row.checked_at;
+      }
       const key = row.slot_key as string;
       if (!prevMap.has(key)) {
         prevMap.set(key, Number(row.remaining ?? 0));
       }
     }
 
-    // Persist current snapshot batch
+    // Persist movements immediately and only store full snapshot batches on change or 15m heartbeat
     if (allSlots.length > 0) {
-      const snapshotPayload = allSlots.map((slot) => ({
-        website_id: websiteId,
-        checked_at: checkedAt,
-        scope: slot.scope,
-        slot_key: slot.slotKey,
-        franchise_type_code: slot.franchiseTypeCode,
-        franchise_type_name: slot.franchiseTypeName,
-        region_code: slot.regionCode,
-        region_name: slot.regionName,
-        province_code: slot.provinceCode,
-        province_name: slot.provinceName,
-        total_slots: slot.totalSlots,
-        remaining: slot.remaining,
-        filed_application: slot.filedApplication,
-        percentage: slot.percentage,
-      }));
-
-      const { error: snapError } = await supabase
-        .from("ltfrb_slot_snapshots")
-        .insert(snapshotPayload);
-
-      if (snapError) {
-        throw new Error(`Failed to store slot snapshots: ${snapError.message}`);
-      }
-
       const movements = detectSlotMovements({
         websiteId,
         allSlots,
         prevRemainingMap: prevMap,
         occurredAt: checkedAt,
       });
+
+      const shouldPersistBatch = shouldPersistSlotSnapshotBatch({
+        prevCount: prevMap.size,
+        currentCount: allSlots.length,
+        movementsCount: movements.length,
+        lastSnapshotAtIso,
+      });
+
+      if (shouldPersistBatch) {
+        const snapshotPayload = allSlots.map((slot) => ({
+          website_id: websiteId,
+          checked_at: checkedAt,
+          scope: slot.scope,
+          slot_key: slot.slotKey,
+          franchise_type_code: slot.franchiseTypeCode,
+          franchise_type_name: slot.franchiseTypeName,
+          region_code: slot.regionCode,
+          region_name: slot.regionName,
+          province_code: slot.provinceCode,
+          province_name: slot.provinceName,
+          total_slots: slot.totalSlots,
+          remaining: slot.remaining,
+          filed_application: slot.filedApplication,
+          percentage: slot.percentage,
+        }));
+
+        const { error: snapError } = await supabase
+          .from("ltfrb_slot_snapshots")
+          .insert(snapshotPayload);
+
+        if (snapError) {
+          throw new Error(`Failed to store slot snapshots: ${snapError.message}`);
+        }
+      }
 
       if (movements.length > 0) {
         await supabase.from("ltfrb_slot_events").insert(movements);
@@ -348,13 +425,22 @@ export async function runSlotMonitorSync(
       }
     }
 
-    // Best-effort retention cleanup: prune snapshots older than 7 days for this tenant
+    // Best-effort retention cleanup: prune snapshots (>7d) and cron runs (>14d) for this tenant
     const cutoffIso = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
-    await supabase
-      .from("ltfrb_slot_snapshots")
-      .delete()
-      .eq("website_id", websiteId)
-      .lt("checked_at", cutoffIso);
+    const cronCutoffIso = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000).toISOString();
+    await Promise.all([
+      supabase
+        .from("ltfrb_slot_snapshots")
+        .delete()
+        .eq("website_id", websiteId)
+        .lt("checked_at", cutoffIso),
+      supabase
+        .from("ltfrb_cron_runs")
+        .delete()
+        .eq("website_id", websiteId)
+        .neq("id", runId)
+        .lt("started_at", cronCutoffIso),
+    ]);
 
     await supabase
       .from("ltfrb_cron_runs")
@@ -379,7 +465,20 @@ export async function runSlotMonitorSync(
       openMatches,
     };
   } catch (err) {
-    const message = err instanceof Error ? err.message : "Unknown error during slot sync";
+    let message = err instanceof Error ? err.message : "Unknown error during slot sync";
+    if (err instanceof LtfrbRateLimitError) {
+      const nextStreak = guard.consecutiveRateLimitErrors + 1;
+      const cooldownUntilIso = computeRateLimitBackoffUntil({
+        consecutiveErrors: nextStreak,
+        retryAfterSeconds: err.retryAfterSeconds,
+      });
+      message = formatRateLimitErrorMessage({
+        httpStatus: err.httpStatus,
+        cooldownUntilIso,
+        consecutiveErrors: nextStreak,
+      });
+    }
+
     // Best-effort retention cleanup: prune snapshots older than 7 days for this tenant
     const cutoffIso = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
     await supabase

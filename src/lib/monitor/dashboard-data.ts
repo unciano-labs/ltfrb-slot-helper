@@ -10,6 +10,10 @@ import type {
   SubmissionLogRow,
   WatchRule,
 } from "@/lib/ltfrb/types";
+import {
+  evaluateCronGuard,
+  type CronRunGuardRow,
+} from "@/lib/monitor/rate-guard";
 import { loadUserBillingState } from "@/lib/monitor/entitlements";
 import {
   resolveUserEntitlements,
@@ -247,9 +251,16 @@ export async function loadDashboardData(options?: {
     lastRun = recentRuns[0] ?? null;
 
     const latestCheckedAt = (latestSnapRes.data as { checked_at?: string } | null)?.checked_at;
-    if (latestCheckedAt) {
-      const ageMs = Date.now() - Date.parse(latestCheckedAt);
-      isStale = Number.isNaN(ageMs) || ageMs >= SNAPSHOT_CACHE_MAX_AGE_MS;
+    const latestSuccessRun = recentRuns.find((run) => run.status === "success");
+    const latestSuccessAt = latestSuccessRun?.finished_at ?? latestSuccessRun?.started_at ?? null;
+    const snapMs = latestCheckedAt ? Date.parse(latestCheckedAt) : NaN;
+    const runMs = latestSuccessAt ? Date.parse(latestSuccessAt) : NaN;
+    const freshestMs = Math.max(
+      Number.isNaN(snapMs) ? -1 : snapMs,
+      Number.isNaN(runMs) ? -1 : runMs
+    );
+    if (freshestMs > 0) {
+      isStale = Date.now() - freshestMs >= SNAPSHOT_CACHE_MAX_AGE_MS;
     }
 
     // Phase 2: load cached snapshot rows AND all user-scoped tables + billing + slot events in parallel
@@ -374,8 +385,24 @@ export async function loadDashboardData(options?: {
   let franchiseTypes = getCachedFranchiseTypesFromMemory() ?? [];
   const hasCachedSlots = regionSlots.length > 0 || provinceSlots.length > 0;
 
+  const cronGuardState = evaluateCronGuard({
+    recentRuns: recentRuns.map(
+      (r): CronRunGuardRow => ({
+        id: r.id,
+        status: r.status,
+        started_at: r.started_at,
+        finished_at: r.finished_at,
+        error_message: r.error_message,
+      })
+    ),
+    triggerSource: "manual",
+  });
+  const inRateLimitBackoff =
+    !cronGuardState.allowed && cronGuardState.reason === "rate_limit_backoff";
+
   const shouldFetchLive =
-    mode === "live" || (mode === "auto" && (!hasCachedSlots || isStale));
+    !inRateLimitBackoff &&
+    (mode === "live" || (mode === "auto" && (!hasCachedSlots || isStale)));
 
   if (shouldFetchLive) {
     try {
